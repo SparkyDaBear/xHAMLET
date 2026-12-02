@@ -52,12 +52,20 @@ def retry_delay(attempt: int) -> float:
     return delay + random.uniform(0, delay / 4)
 
 
-def is_complete_raw(path: Path) -> bool:
+def is_complete_raw(path: Path, expected_size: Optional[int] = None) -> bool:
     return (
         path.is_file()
         and path.stat().st_size > 0
         and not path.with_name(path.name + ".aria2").exists()
+        and (expected_size is None or path.stat().st_size == expected_size)
     )
+
+
+def pride_raw_size(file_info: Dict[str, Any]) -> Optional[int]:
+    size = file_info.get("fileSizeBytes")
+    if file_info.get("extractedFromArchive") or type(size) is not int or size <= 0:
+        return None
+    return size
 
 
 class RawFileProcessor:
@@ -191,11 +199,17 @@ class RawFileProcessor:
                         return idx, {"filename": filename, "status": "aborted"}
 
             local_raw = self.work_dir / filename
+            expected_size = pride_raw_size(file_info)
+            if self.require_raw and expected_size is None:
+                logger.warning("[%d/%d] %s: no PRIDE RAW size; skipping", idx, total, filename)
+                return idx, {"filename": filename, "status": "skipped_no_pride_size"}
             if not ftp_url and not local_raw.exists():
                 logger.warning("[%d/%d] No FTP URL for %s — skipping", idx, total, filename)
                 return idx, {"filename": filename, "status": "skipped_no_url"}
 
-            result = self._process_single_file(filename, ftp_url, idx, total, files_to_assess)
+            result = self._process_single_file(
+                filename, ftp_url, idx, total, files_to_assess, expected_size
+            )
 
             # Serial mode only: cool down after consecutive failures; abort only
             # when repeated cooldowns bring no successful file.
@@ -251,7 +265,7 @@ class RawFileProcessor:
                     except Exception as exc:
                         logger.error("Unexpected error in Phase 1 worker: %s", exc)
 
-        # A single missing RAW blocks ReLink, so give failed files one more pass.
+        # Give failed downloads one more pass before proceeding with available inputs.
         retry_slots = [
             i for i, r in enumerate(per_file_results) if r is not None and r["status"] == "failed"
         ]
@@ -265,7 +279,7 @@ class RawFileProcessor:
                 idx, file_info = indexed_files[i]
                 result = self._process_single_file(
                     file_info.get("fileName", ""), file_info.get("ftpUrl", ""),
-                    idx, total, files_to_assess,
+                    idx, total, files_to_assess, pride_raw_size(file_info),
                 )
                 per_file_results[i] = result
                 if result["status"] != "failed":
@@ -311,7 +325,8 @@ class RawFileProcessor:
     # ------------------------------------------------------------------
 
     def _process_single_file(
-        self, filename: str, ftp_url: str, idx: int, total: int, files_to_assess: Optional[set] = None
+        self, filename: str, ftp_url: str, idx: int, total: int,
+        files_to_assess: Optional[set] = None, expected_size: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Download → metadata JSON → optional mzML → optional .raw cleanup."""
         if files_to_assess is None:
@@ -336,7 +351,7 @@ class RawFileProcessor:
             return result
 
         # Resume support: skip if metadata already produced
-        raw_complete = is_complete_raw(raw_path)
+        raw_complete = is_complete_raw(raw_path, expected_size if self.require_raw else None)
         if metadata_json.exists() and (not self.require_raw or raw_complete):
             logger.info("[%d/%d] %s: metadata already exists — skipping", idx, total, filename)
             result["status"] = "skipped_existing"
@@ -352,7 +367,7 @@ class RawFileProcessor:
             )
         else:
             logger.info("[%d/%d] Downloading %s ...", idx, total, filename)
-            if not self._download_file(ftp_url, filename):
+            if not self._download_file(ftp_url, filename, expected_size if self.require_raw else None):
                 logger.error("[%d/%d] Download failed for %s", idx, total, filename)
                 return result
 
@@ -393,7 +408,7 @@ class RawFileProcessor:
     # Tool wrappers
     # ------------------------------------------------------------------
 
-    def _download_file(self, ftp_url: str, filename: str) -> bool:
+    def _download_file(self, ftp_url: str, filename: str, expected_size: Optional[int] = None) -> bool:
         """Download a single file with the configured backend, retrying transient failures."""
         url = urlsplit(ftp_url)
         if url.scheme == "ftp" and url.hostname == "ftp.pride.ebi.ac.uk":
@@ -463,9 +478,15 @@ class RawFileProcessor:
                         if not part.is_file() or part.stat().st_size == 0:
                             logger.error("wget produced no data for %s", filename)
                             return False
+                        if expected_size is not None and part.stat().st_size != expected_size:
+                            logger.error(
+                                "Downloaded %s has %d bytes; PRIDE expects %d",
+                                filename, part.stat().st_size, expected_size,
+                            )
+                            return False
                         part.replace(dest)
-                    if not is_complete_raw(dest):
-                        logger.error("Downloaded file missing, empty, or incomplete: %s", dest)
+                    if not is_complete_raw(dest, expected_size):
+                        logger.error("Downloaded file missing, incomplete, or differs from PRIDE size: %s", dest)
                         return False
                     logger.info(
                         "Downloaded %s (%.1f MB)", filename, dest.stat().st_size / 1024 / 1024

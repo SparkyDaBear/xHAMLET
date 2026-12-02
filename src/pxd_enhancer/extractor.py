@@ -17,12 +17,35 @@ from .data_store import DataStore
 from .llm_client import LLMClient
 from .prompt_templates import PromptTemplates
 from .xi_config_generator import XiConfigGenerator
-from .raw_processor import RawFileProcessor, is_complete_raw
+from .raw_processor import RawFileProcessor, is_complete_raw, pride_raw_size
 from .assessor_runner import AssessorRunner
 from .sdrf_writer import SDRFWriter
 from .relink_runner import ReLinkRunner
 
 logger = logging.getLogger(__name__)
+
+
+def select_relink_raws(
+    work_dir: Path, files: List[Dict[str, Any]], limit: Optional[int]
+) -> tuple[List[Path], List[Dict[str, Any]]]:
+    raw_files = [f for f in files if str(f.get("fileName", "")).lower().endswith(".raw")]
+    if limit is not None:
+        raw_files = raw_files[:limit]
+    ready = []
+    skipped = []
+    for file_info in raw_files:
+        name = file_info["fileName"]
+        path = work_dir / name
+        expected = pride_raw_size(file_info)
+        if expected is None:
+            reason = "missing PRIDE RAW size"
+        elif not is_complete_raw(path, expected):
+            reason = "missing, interrupted, empty, or size mismatch"
+        else:
+            ready.append(path)
+            continue
+        skipped.append({"filename": name, "reason": reason, "expected_bytes": expected})
+    return ready, skipped
 
 
 class PXDMetadataEnhancer:
@@ -350,7 +373,8 @@ class PXDMetadataEnhancer:
                     )
                     raw_result = processor.run(file_list)
                     result["stages"]["raw_processing"] = (
-                        "success" if raw_result.get("files_failed", 0) == 0 else "partial"
+                        "success" if raw_result.get("files_processed", 0) == raw_result.get("files_total", 0)
+                        and raw_result.get("files_failed", 0) == 0 else "partial"
                     )
                     result["raw_processing"] = raw_result
                     logger.info(
@@ -607,28 +631,22 @@ class PXDMetadataEnhancer:
                     xi_crosslink_conf = Path(result["xi_config_paths"]["crosslinking"])
 
                     all_files = (pride_data.get("files", {}) or {}).get("files", [])
-                    raw_names = [
-                        f.get("fileName", "") for f in all_files
-                        if str(f.get("fileName", "")).lower().endswith(".raw")
-                    ]
-                    if limit is not None:
-                        raw_names = raw_names[:limit]
-                    incomplete_raw_names = [
-                        name for name in raw_names
-                        if not is_complete_raw(pxd_dir / "work" / name)
-                    ]
-                    if incomplete_raw_names:
-                        raise FileNotFoundError(
-                            "ReLink requires all selected RAW downloads to be complete; "
-                            "missing, empty, or interrupted: " + ", ".join(incomplete_raw_names)
+                    raw_paths, skipped_raws = select_relink_raws(pxd_dir / "work", all_files, limit)
+                    result["relink_input_coverage"] = {
+                        "selected": len(raw_paths) + len(skipped_raws),
+                        "eligible": len(raw_paths),
+                        "skipped": skipped_raws,
+                    }
+                    if skipped_raws:
+                        logger.warning(
+                            "ReLink will skip %d incomplete or unverifiable RAW file(s): %s",
+                            len(skipped_raws),
+                            ", ".join(f"{item['filename']} ({item['reason']})" for item in skipped_raws),
                         )
-                    raw_paths = [
-                        pxd_dir / "work" / raw_name for raw_name in raw_names
-                    ]
 
                     if not raw_paths:
                         raise FileNotFoundError(
-                            f"No local RAW files found in {pxd_dir / 'work'} for ReLink stage"
+                            f"No PRIDE-size-verified RAW files found in {pxd_dir / 'work'} for ReLink stage"
                         )
 
                     assessor_mzml_paths = list((pxd_dir / "work").glob("*.mzML"))
@@ -662,7 +680,7 @@ class PXDMetadataEnhancer:
                         extra_args=relink_extra_args or None,
                         force_taxid=force_taxid,
                     )
-                    result["stages"]["relink"] = "success"
+                    result["stages"]["relink"] = "partial" if skipped_raws else "success"
                     result["relink"] = relink_result
                 except Exception as exc:
                     logger.error("ReLink stage failed: %s", exc, exc_info=True)

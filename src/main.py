@@ -226,9 +226,10 @@ Examples:
         default=None,
         metavar="TAXID",
         help=(
-            "Run ReLink against this single NCBITaxon ID (e.g. 9606) instead of the "
-            "organisms in the SDRF. Only affects the UniProt FASTA fallback when "
-            "PRIDE supplies no FASTA. Default: use SDRF organisms."
+            "Run ReLink for this single NCBITaxon ID (e.g. 9606) instead of the "
+            "organisms in the SDRF. A PRIDE-supplied FASTA is still used when present; "
+            "the taxid then only names the run directory, and otherwise selects the "
+            "UniProt FASTA. Default: use SDRF organisms."
         )
     )
 
@@ -498,7 +499,10 @@ def main():
                 logger.error("✗ %s — ReLink stage failed; stages: %s", pxd, stages)
                 continue
             succeeded.append(pxd)
-            logger.info("✓ %s — stages: %s", pxd, stages)
+            if args.relink and stages.get("relink") == "partial":
+                logger.warning("%s — ReLink completed with partial RAW input; stages: %s", pxd, stages)
+            else:
+                logger.info("✓ %s — stages: %s", pxd, stages)
 
         except Exception as e:
             failed.append(pxd)

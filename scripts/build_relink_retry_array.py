@@ -121,11 +121,11 @@ def main() -> None:
     output = args.output or args.batch_dir / "retry_array_manifest.tsv"
     include, skipped = build(args.batch_dir, args.store, active_job_names())
     with output.open("w", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t")
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(["pxd", "script"])
         writer.writerows(include)
     with output.with_name(output.stem + "_skipped.tsv").open("w", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t")
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(["pxd", "reason"])
         writer.writerows(skipped)
 

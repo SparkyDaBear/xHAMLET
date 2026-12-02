@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import unittest
@@ -24,7 +25,9 @@ class ReLinkStorageTests(unittest.TestCase):
             extra_args = ["-work-dir", str(root / "nextflow-work")] if external_work else None
             if external_work:
                 (root / "nextflow-work").mkdir()
-            with patch("pxd_enhancer.relink_runner.subprocess.run", side_effect=[completed, cleaned]) as run:
+            with patch.dict(os.environ, {}, clear=True), patch(
+                "pxd_enhancer.relink_runner.subprocess.run", side_effect=[completed, cleaned]
+            ) as run:
                 result = runner.run_nextflow(
                     input_sdrf=root / "input.sdrf.tsv",
                     fasta_path=root / "input.fasta",
@@ -47,6 +50,46 @@ class ReLinkStorageTests(unittest.TestCase):
         self.assertEqual(command[command.index("-name") + 1], "xhamlet_pxd_test")
         self.assertEqual(calls[1].args[0], ["nextflow", "clean", "xhamlet_pxd_test", "-f"])
         self.assertEqual(result["cleanup"]["returncode"], 0)
+        self.assertEqual(calls[0].kwargs["cwd"], calls[1].kwargs["cwd"])
+        self.assertTrue(calls[0].kwargs["cwd"].endswith("/results/.nextflow-run"))
+        self.assertNotEqual(command[2], ".")
+
+    def test_nextflow_state_cleanup_is_private(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            checkout = root / "checkout"
+            first = root / "first"
+            second = root / "second"
+            for directory in (checkout, first, second):
+                (directory / ".nextflow").mkdir(parents=True)
+                (directory / ".nextflow.log").write_text("existing state")
+            runner = ReLinkRunner(str(checkout))
+            runner._clean_nextflow_state(first)
+            self.assertFalse((first / ".nextflow").exists())
+            self.assertFalse((first / ".nextflow.log").exists())
+            for directory in (checkout, second):
+                self.assertTrue((directory / ".nextflow").exists())
+                self.assertTrue((directory / ".nextflow.log").exists())
+            runner._clean_nextflow_state(second, preserve_cache=True)
+            self.assertTrue((second / ".nextflow").exists())
+
+    def test_slurm_resource_config_is_injected(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            env = {"SLURM_JOB_ID": "123", "SLURM_CPUS_PER_TASK": "16",
+                   "SLURM_MEM_PER_NODE": "65536"}
+            completed = subprocess.CompletedProcess([], 0, stdout="")
+            with patch.dict(os.environ, env, clear=True), patch(
+                "pxd_enhancer.relink_runner.subprocess.run", return_value=completed
+            ) as run:
+                ReLinkRunner(str(root)).run_nextflow(
+                    input_sdrf=root / "input.tsv", fasta_path=root / "input.fasta",
+                    raw_root_dir=root, xi_linear_config=root / "linear.conf",
+                    xi_crosslink_config=root / "crosslink.conf", outdir=root / "results",
+                    profile="singularity", resume=False, run_name="test_slurm",
+                )
+            configs = [arg for arg in run.call_args_list[0].args[0] if arg.endswith(".config")]
+            self.assertTrue(any(path.endswith("relink_slurm_resources.config") for path in configs))
 
     def test_failed_run_is_cleaned_to_limit_disk_growth(self):
         result, calls = self._run_nextflow(1)
@@ -54,6 +97,32 @@ class ReLinkStorageTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1].args[0], ["nextflow", "clean", "xhamlet_pxd_test", "-f"])
         self.assertEqual(result["cleanup"]["returncode"], 0)
+
+    def test_nextflow_console_output_is_persisted_and_tail_is_bounded(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            def execute(command, **kwargs):
+                if command[1] == "run":
+                    stream = kwargs["stdout"]
+                    self.assertTrue(Path(stream.name).is_file())
+                    stream.write("x" * 10000 + "\nfinal diagnostic\n")
+                    stream.flush()
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 0, stdout="cleaned")
+
+            with patch.dict(os.environ, {}, clear=True), patch(
+                "pxd_enhancer.relink_runner.subprocess.run", side_effect=execute
+            ):
+                result = ReLinkRunner(str(root)).run_nextflow(
+                    input_sdrf=root / "input.tsv", fasta_path=root / "input.fasta",
+                    raw_root_dir=root, xi_linear_config=root / "linear.conf",
+                    xi_crosslink_config=root / "crosslink.conf", outdir=root / "results",
+                    profile="singularity", resume=False, run_name="persisted_output",
+                )
+            self.assertGreater(Path(result["stdout_log"]).stat().st_size, 10000)
+            self.assertTrue(result["stdout_tail"].endswith("final diagnostic\n"))
+            self.assertLessEqual(len(result["stdout_tail"]), 2000)
 
     def test_relink_publish_mode_is_hard_link(self):
         config = (REPO_ROOT / "tools" / "relink" / "nextflow.config").read_text()

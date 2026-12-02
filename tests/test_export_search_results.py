@@ -188,8 +188,55 @@ class ExportTests(unittest.TestCase):
             mapping = pxd / "search_results/scan_map.csv"
             mapping.write_text("scan_id,search_group,search_stage,run,scan,scan_title\n")
             with self.assertRaisesRegex(ValueError, "no linear provenance"):
-                export_linear_website(store, catalog, output)
+                export_linear_website(store, catalog, output, strict=True)
             self.assertEqual((output / "index.json").read_bytes(), previous)
+
+    def test_linear_website_skips_bad_project_and_keeps_good_and_previous_entries(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = root / "store"
+            first, _ = self.prepare(store)
+            export_pxd(first)
+            # A second, valid project and a third that will break.
+            for name in ("PXD000002", "PXD000003"):
+                (store / name).mkdir()
+                for item in (first / "search_results").iterdir():
+                    (store / name / "search_results").mkdir(exist_ok=True)
+                    (store / name / "search_results" / item.name).write_bytes(item.read_bytes())
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"projects": [{"accession": a} for a in ("PXD000001", "PXD000002", "PXD000003")]}))
+            output = root / "web/data/linear"
+            before = export_linear_website(store, catalog, output)
+            self.assertEqual(sorted(before["projects"]), ["PXD000001", "PXD000002", "PXD000003"])
+
+            (store / "PXD000002/search_results/scan_map.csv").write_text(
+                "scan_id,search_group,search_stage,run,scan,scan_title\n")
+            failures = []
+            after = export_linear_website(store, catalog, output, errors=failures)
+            self.assertEqual([accession for accession, _ in failures], ["PXD000002"])
+            self.assertIn("no linear provenance", failures[0][1])
+            self.assertEqual(after["projects"]["PXD000002"], before["projects"]["PXD000002"])
+            self.assertEqual(after["projects"]["PXD000001"], before["projects"]["PXD000001"])
+            self.assertEqual(json.loads((output / "index.json").read_text()), after)
+
+            # A failing project with no previous entry is omitted instead of aborting the export.
+            output2 = root / "web/data/linear2"
+            failures = []
+            fresh = export_linear_website(store, catalog, output2, errors=failures)
+            self.assertEqual(sorted(fresh["projects"]), ["PXD000001", "PXD000003"])
+            self.assertEqual([accession for accession, _ in failures], ["PXD000002"])
+
+    def test_linear_website_fails_when_no_project_can_be_exported(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = root / "store"
+            pxd, _ = self.prepare(store)
+            export_pxd(pxd)
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"projects": []}))
+            with self.assertRaisesRegex(ValueError, "No project could be exported"):
+                export_linear_website(store, catalog, root / "web/data/linear")
+            self.assertFalse((root / "web/data/linear/index.json").exists())
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ LINE=$(awk -F'\t' -v n="$SLURM_ARRAY_TASK_ID" 'NR == n + 1 {print $1 "\t" $2}' "
 [[ -n "$LINE" ]] || { echo "No manifest row for task $SLURM_ARRAY_TASK_ID" >&2; exit 1; }
 PXD=${LINE%%$'\t'*}
 SCRIPT=${LINE#*$'\t'}
+SCRIPT=${SCRIPT%$'\r'}
 RUN_DIR="$(dirname "$SCRIPT")/runs/$PXD"
 mkdir -p "$RUN_DIR"
 LOG="$RUN_DIR/slurm_${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}.log"
