@@ -18,7 +18,7 @@ store/<PXD>/
 ├── pride/             tracked   PRIDE project metadata and file list
 ├── pmc/               tracked   Publication full text (PMC BioC)
 ├── ncbi/              tracked   NCBI lookup cache (often empty)
-├── llm/               tracked   LLM extraction responses and RAW-file assignments
+├── llm/               tracked   LLM extraction responses (older stores also hold legacy file-assignment files)
 ├── assessment/        tracked   Per-RAW instrument metadata and spectral summary
 ├── sdrf/              tracked   Generated SDRF
 ├── configs/           tracked   xiSEARCH crosslink/linear search configs
@@ -44,7 +44,7 @@ Cached JSON files written through `DataStore`
 | `pmc/full_text.json` | Stage 2, PMC client | Linked publication full text, when available |
 | `ncbi/` | Stage 2, NCBI client | DOI→PMID lookup cache; usually empty, so usually absent from git |
 | `llm/responses.json` | Stage 5, LLM client | Parsed answers for the extraction prompts |
-| `llm/file_assignments.json`, `llm/file_assignment_map.json` | Stage 5 | Per-RAW-file organism, taxid, crosslinker, and cluster |
+| `llm/file_assignments.json`, `llm/file_assignment_map.json` | Legacy (not written by the current pipeline) | Per-RAW-file LLM clustering output from before file clustering was retired on 2026-10-15; nothing reads them |
 | `assessment/<raw>-metadata.json` | Stage 3, ThermoRawFileParser | Instrument and acquisition metadata per RAW file |
 | `assessment/study_metadata.json`, `assessment/spectral_summary.json` | Stage 4, mzML assessor | Spectral QC summary across files |
 | `sdrf/<PXD>.sdrf.tsv` | Stage 6, SDRF writer | Crosslinking SDRF used as ReLink input |
@@ -52,7 +52,17 @@ Cached JSON files written through `DataStore`
 | `enhanced/metadata.json` | Stage 10 | Final merged view of all stages for the PXD |
 | `af3_predictions/<job>/` | `scripts/promote_af3_predictions.py` | See below |
 
-Temporary assessment mzML files are deleted after stage 4.
+Assessment mzML files are temporary: `--clean-mzml` deletes them after the assessor runs, and with `--relink` any that remain are deleted just before ReLink starts.
+
+For ReLink, direct PRIDE RAW files are eligible only when their local byte size
+equals the positive `fileSizeBytes` in the PRIDE file list and no aria2
+partial marker remains. Missing, partial, mismatched, or unverifiable inputs
+are skipped with warnings; if no verified RAW remains, ReLink fails. RAWs
+extracted from archives have no individual PRIDE manifest size and are therefore
+not eligible. Successful searches using a subset are marked `partial` in
+`enhanced/metadata.json`, with selected and eligible counts and skipped names
+in `relink_input_coverage`. A partial run exits successfully but is not a
+complete dataset search.
 
 ### `search_results/`
 
@@ -132,25 +142,39 @@ and can be re-downloaded from PRIDE.
 
 ```
 relink/
-├── fasta/taxid_<id>.fasta                 Search FASTA (project FASTA or UniProt proteome)
-└── taxid_<id>/<chem>/results/             Nextflow --outdir for one taxid/crosslinker group
-    ├── sdrf_parsing/                      ReLink design TSV and xi configs used
-    ├── mzml/                              RAW→mzML conversions (hundreds of MB each)
-    ├── linear_search/                     xiSEARCH linear CSV + peaks TSV
-    ├── recalibrated/                      Mass-error tables, plots, recalibrated mzML
-    ├── crosslinking_search/               xiSEARCH crosslink CSV + peaks CSV (~100+ MB)
-    ├── fdr/results.mzid                   xiFDR mzIdentML; the catalog import source
-    ├── multiqc/                           MultiQC report
-    ├── pipeline_info/                     Nextflow trace, timeline, report, params, DAG
-    └── .nextflow-run/                     Per-group Nextflow launch directory and history
+├── fasta/                                 Search FASTAs: each PRIDE-supplied file under its own name,
+│                                          combined_pride_<digest>.fasta when there are several, or
+│                                          taxid_<id>.fasta (UniProt proteome, hard link to the shared cache)
+└── taxid_<id>/<chem>/                     One taxid/crosslinker group
+    ├── <PXD>.sdrf.tsv                     SDRF filtered to the RAW files searched
+    └── results/                           Nextflow --outdir
+        ├── sdrf_parsing/                  ReLink design TSV and xi configs used
+        ├── mzml/                          RAW→mzML conversions (hundreds of MB each)
+        ├── linear_search/                 xiSEARCH linear CSV + peaks TSV
+        ├── recalibrated/                  Mass-error tables, plots, recalibrated mzML
+        ├── crosslinking_search/           xiSEARCH crosslink CSV + peaks CSV (~100+ MB)
+        ├── fdr/results.mzid               xiFDR mzIdentML; the catalog import source
+        ├── multiqc/                       MultiQC report
+        ├── pipeline_info/                 Nextflow trace, timeline, report, params, DAG
+        └── .nextflow-run/                 Per-group Nextflow launch directory and history
 ```
 
-`<chem>` (e.g. `bs3`, `dsso`) is omitted when no crosslinker name was resolved.
+`<chem>` (e.g. `bs3`, `dsso`; `safe_run_name` of the crosslinker) is omitted when no
+crosslinker name was resolved, which is how older results are laid out
+(`relink/taxid_<id>/results/`).
 This tree is written by `src/pxd_enhancer/relink_runner.py` and the
-`tools/relink` Nextflow workflow. Nextflow task work directories live under
-`assets/slurm/<batch>/runs/<PXD>/work`, not in the store, and are cleaned
-after a successful run. Everything here can be regenerated with `--relink`
+`tools/relink` Nextflow workflow. Nextflow task work directories are not in the store: they
+are set with `--relink-work-dir` (the Slurm scripts use `<batch>/runs/<PXD>/work`, or
+`/scratch/ims86/xhamlet/<PXD>/run/work` for the scratch scripts), and `nextflow clean` removes each
+run's work files afterwards. Everything here can be regenerated with `--relink`
 once the RAW files are downloaded again.
+
+### Scratch runs
+
+Scripts that run on scratch (`/scratch/ims86/xhamlet/<PXD>/`, see [OPERATIONS.md](OPERATIONS.md))
+build a temporary copy of `store/<PXD>/` there, excluding RAW, mzML, `work/` and `results/`, run
+the pipeline against that copy, then rsync the results back to `store/<PXD>/` without RAW, mzML or
+Nextflow work files. Scratch is removed after a successful run and kept after a failure.
 
 ## Derived data outside the store
 
@@ -159,7 +183,8 @@ once the RAW files are downloaded again.
 | `xhamlet-results.sqlite3` | No (`*.sqlite3`) | Result catalog built from the store; see [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) |
 | `web/results-explorer/data/catalog.json` | Yes | Static snapshot used by the explorer; see [RESULT_CATALOG_AND_EXPLORER.md](RESULT_CATALOG_AND_EXPLORER.md) |
 | `af3_ppi_jobs/` | No | AF3 job inputs, SLURM scripts, and full outputs |
-| `reference_data/uniprot_fasta/` | No | Cached UniProt proteomes used for searches and AF3 sequences |
+| `reference_data/uniprot_fasta/` | No | Cached UniProt proteomes used for searches and AF3 sequences (override with `XHAMLET_UNIPROT_FASTA_CACHE`) |
+| `reference_data/humap3/`, `reference_data/complex_portal/` | Yes | hu.MAP 3.0 and Complex Portal downloads with `provenance.json` (SHA-256, release), loaded into the catalog by `scripts/sync_reference_ppis.py` |
 
 ## Adding new content to the store
 

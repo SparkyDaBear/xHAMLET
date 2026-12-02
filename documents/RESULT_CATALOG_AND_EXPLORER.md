@@ -2,8 +2,8 @@
 
 The database catalog and the static result explorer both read an xHAMLET
 `storage.base_dir`. They retain metadata, provenance, and result summaries;
-they never ingest RAW, mzML, or FASTA binary content into PostgreSQL or the
-GitHub Pages repository.
+they never ingest RAW, mzML, or FASTA binary content into the database or the
+GitHub Pages repository. The tables are documented in [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md).
 
 ## Database Synchronization
 
@@ -88,7 +88,7 @@ The implementation preserves the core schema information plus the output
 surfaces needed to audit a PXD:
 
 - PRIDE project JSON, publication JSON, complete LLM JSON, parsed LLM fields,
-  enriched metadata, file assignments, SDRF, Xi configs, and assessment JSON;
+  enriched metadata, SDRF, Xi configs, and assessment JSON;
 - per-artifact relative path, category, size, mtime, and checksum; complete JSON
   content; and complete generated SDRF, TSV, CSV, and Xi config text;
 - pipeline stage status, processing time, and the xHAMLET Git revision;
@@ -96,7 +96,7 @@ surfaces needed to audit a PXD:
   crosslinker configuration lines, and mzIdentML documents; and
 - mzIdentML checksum, XML version/namespace, declared search databases and
   software, spectrum-result count, spectrum-item count, passing-item count,
-  parse-completion status, source RAW roster, and file-clustering assignments.
+  parse-completion status, and the source RAW roster.
 
 Only paired, rank-1, FDR-passing cross-link observations without referenced
 decoy peptide evidence enter the catalog and downstream AF3 selection.
@@ -107,16 +107,17 @@ sequences, protein accessions and positions, charge, xi score, and cross-link
 group identifier. The static snapshot groups those observations by PXD, ReLink
 run, and source RAW, leaving large mzIdentML XML files external.
 
-The importer does not yet normalize every PSM, peptide modification, protein
-evidence, and CV parameter described as future work in `DATABASE_SCHEMA.md`.
-A complete scientific warehouse still needs that Phase 2 expansion for
-arbitrary SQL analysis beyond the compact cross-link catalog.
+The importer does not normalize every PSM, peptide modification, protein
+evidence, and CV parameter; the unbuilt design for that is kept in
+[analysis/MZIDENTML_NORMALIZED_SCHEMA_PROPOSAL.md](analysis/MZIDENTML_NORMALIZED_SCHEMA_PROPOSAL.md).
+Arbitrary SQL analysis beyond the compact cross-link catalog needs the original
+`results.mzid` files.
 
 ## Static Explorer
 
 The explorer lives in `web/results-explorer/`; it is plain HTML, CSS, and
 JavaScript so it can be hosted on GitHub Pages. Its catalog is generated from
-the PostgreSQL results database, after the selected PXD records are updated:
+the results database (SQLite by default), after the selected PXD records are updated:
 
 ```bash
 python scripts/sync_result_database.py --config configs/config.yaml --all --static-snap
@@ -156,7 +157,11 @@ python scripts/export_linear_website.py
 
 Only PXDs represented in the snapshot may be exported. The command checks scan
 provenance and source checksums, writes deterministic gzip chunks of up to
-5,000 rows, and replaces the index only after every project succeeds. It does
+5,000 rows, and replaces the index atomically at the end. A project that fails
+its checks is skipped and listed (the command then exits with status 1): it
+keeps its entry from the previous index when there is one, otherwise it is
+omitted and shown as unavailable. Pass `--strict` to abort on the first failure
+and leave the index untouched. It does
 not synchronize the SQLite catalog. Empty exports are represented explicitly;
 projects without a linear export are shown as unavailable. Browsers must support
 gzip `DecompressionStream` unless the host already decompresses the response.
@@ -164,13 +169,9 @@ Commit the index and referenced chunks to publish them. Old content-addressed
 chunks are not automatically deleted on regeneration; review obsolete files
 before removing them.
 
-Recommended additional publishable artifacts are already included when they
-exist: PRIDE project metadata, LLM responses and evidence, enhanced result
-metadata, file-assignment maps, spectral summaries, SDRF files and validation
-status, Xi configs, ReLink samplesheets, MultiQC reports, and mzIdentML files.
 Avoid publishing raw files, mzML, FASTA, Nextflow work directories, keys, or
-unredacted log files. Add `--include-work-files` only for a deliberately
-restricted, authenticated artifact host.
+unredacted log files; the importer already skips `.raw`, `.mzML` and FASTA
+suffixes.
 
 ## GitHub Pages and R2
 

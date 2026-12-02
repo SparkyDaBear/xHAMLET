@@ -2,41 +2,49 @@
 
 https://github.com/NCEMS/XLMS-PPI-working-group
 
-xHAMLET processes PRIDE XL-MS studies and produces:
-- Structured metadata enriched with LLM extraction
-- SDRF files for crosslinking studies
-- XiSearch configuration files
-- Optional ReLink runs
+xHAMLET takes PRIDE crosslinking mass spectrometry (XL-MS) projects through metadata
+extraction, a ReLink crosslink search, a result catalog, AlphaFold3 inputs and a static results
+website. For each PXD it produces:
+
+- structured metadata extracted from PRIDE and the publication with an LLM;
+- an SDRF file (crosslinking template);
+- xiSEARCH configuration files, one pair per crosslinker chemistry;
+- with `--relink`, ReLink crosslink and linear search results and compact CSV exports.
+
+Downstream of the per-PXD pipeline, the repository also builds a SQLite result catalog (with an
+index of protein pairs checked against hu.MAP 3.0 and Complex Portal), AlphaFold3 job files for
+crosslink-supported pairs, and the data for the results website.
 
 ## What The Pipeline Does
 
-The [subunit coverage notebook](src/analysis/subunit_xl_coverage.ipynb) uses
-accepted catalog observations and their source mzIdentML files to compare
-crosslinkable-residue coverage by UniProt subunit count. It uses the cached
-reviewed FASTA and the [UniProt subunit annotation snapshot](assets/uniprot_9606_reviewed_subunits.tsv).
-It also plots the subunit-count distribution of unique XL-associated proteins
-and a linear-search baseline that includes zero coverage for proteins with no
-accepted XL in the same completed search groups.
-Plot 4 uses seven panels in one column with a shared x-axis (subunit counts
-1–6). The top panel shows the fraction of linear-search proteins with zero
-localized unique XLs; the others show the fraction with at least N.
-Plot 5 is a stacked bar chart of linear-search proteins split into linear-only
-and those with at least one accepted ReLink XL, by subunit count 1–6.
+For each PXD accession, `src/main.py` runs ten stages:
 
-For each PXD accession, xHAMLET runs a staged workflow:
-
-1. PRIDE metadata fetch
-2. Publication fetch (PMID/PMCID, DOI fallback)
-3. Raw processing (download, thermorawfileparser, optional mzML conversion)
-4. Spectral merge (thermoraw + mzML_assessor + fallback data)
+1. PRIDE metadata fetch (including ZIP-archive RAW extraction when PRIDE lists no `.raw` files)
+2. Publication fetch (PMID → PMCID, with a DOI fallback)
+3. Raw processing (download, ThermoRawFileParser metadata, mzML conversion and mzML assessor)
+4. Spectral merge (ThermoRawFileParser, mzML assessor, PRIDE and publication data)
 5. LLM metadata extraction
 6. SDRF generation
 7. SDRF validation
 8. Xi config generation
-9. Optional ReLink
+9. ReLink (opt-in with `--relink`)
 10. Final metadata save
 
-Detailed architecture: [documents/ARCHITECTURE.md](documents/ARCHITECTURE.md)
+Every stage caches its result under `store/<PXD>/` and later runs reuse it unless
+`--force-refresh` is given.
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [documents/ARCHITECTURE.md](documents/ARCHITECTURE.md) | End-to-end description: stages, ReLink, database, website, AF3 |
+| [documents/OPERATIONS.md](documents/OPERATIONS.md) | Running batches on Slurm, retries, scratch, status checks, publishing |
+| [documents/PXD_ENHANCER_README.md](documents/PXD_ENHANCER_README.md) | `pxd_enhancer` Python module reference and configuration |
+| [documents/XI_CONFIG_GENERATOR_SUMMARY.md](documents/XI_CONFIG_GENERATOR_SUMMARY.md) | Crosslinker registry, Xi configs, adding a crosslinker |
+| [documents/STORE_LAYOUT.md](documents/STORE_LAYOUT.md) | What is in `store/<PXD>/` and what git tracks |
+| [documents/DATABASE_SCHEMA.md](documents/DATABASE_SCHEMA.md) | Result catalog tables and views |
+| [documents/RESULT_CATALOG_AND_EXPLORER.md](documents/RESULT_CATALOG_AND_EXPLORER.md) | Catalog sync and the static website |
+| [documents/analysis/](documents/analysis) | Dated analyses and design proposals (not maintained as current documentation) |
 
 ## Quick Start
 
@@ -66,8 +74,9 @@ pip install -r requirements.txt
 Set credentials:
 
 ```bash
-export OPENAI_API_KEY="your-openai-key"
-export NCBI_API_KEY="your-ncbi-key"   # optional
+export OPENROUTER_API_KEY="your-openrouter-key"   # or OPENAI_API_KEY; OpenRouter is used when set
+export NCBI_EMAIL="you@example.org"               # optional; enables the DOI publication fallback
+export NCBI_API_KEY="your-ncbi-key"                # optional; higher NCBI rate limit
 ```
 
 ### 2) Verify config file in configs/
@@ -91,149 +100,34 @@ python src/main.py --pxd PXD042173 --config configs/config.yaml --verbose
 python src/main.py --pxd-file assets/crosslinking_datasets_list.tsv --config configs/config.yaml
 ```
 
+Dataset lists in `assets/` (rows excluding the header): `crosslinking_datasets_list.tsv` (1,045),
+`crosslinking_datasets_true_subset.csv` (474), `crosslinking_datasets_confident_subset.csv` (535),
+`crosslinking_datasets_curated_subset.csv` (142) and
+`crosslinking_datasets_currated_and_confidence_112test_subset.csv` (112, the curated PXDs that are also
+in the confident subset). `--pxd-file` reads a **tab-separated** file with an `Accession` column (any
+case; `#` comment lines are skipped), so it works with the `.tsv` list but not with the comma-separated
+`.csv` subsets. The Slurm generator accepts CSV files with an `accession`, `PXD` or `PXDs` column, or a
+headerless list of PXDs.
+
 ### 5) One Slurm job per PXD (ROAR)
 
-The CPU-only template `assets/templates/xHAMLETfull.slurm` runs the full Python
-pipeline, including ReLink with Singularity, in a single allocation per PXD.
-It replaces the copied HAMLET Nextflow/GPU templates; xHAMLET does not need a GPU.
-Defaults are `basic`, account `ncems_cr_default`, 16 CPUs, 64 GB, and seven days.
-Edit the template's scheduler directives for a different allocation.
-
-Export `OPENROUTER_API_KEY` or `OPENAI_API_KEY` before submission; Slurm inherits
-the environment. No credentials are written into job scripts. The template uses
-the existing ROAR conda installation and xhamlet environment; override
-`CONDA_BASE` and `XHAMLET_ENV` in the submission environment if needed.
-
-For the 50-dataset pilot, select the smallest positive RAW-file counts (ties
-broken by accession), excluding the student's 13 datasets:
+`assets/templates/xHAMLETfull.slurm` runs the whole pipeline, including ReLink with Singularity, in one
+CPU allocation per PXD (partition `basic`, account `ncems_cr_default`, 16 CPUs, 128 GB, seven days;
+`--force-taxid 9606`). `src/job_scripts/gen_slurm_per_pxd.py` renders it for a list of PXDs and can
+submit the jobs in batches or in throttled chains:
 
 ```bash
+export OPENROUTER_API_KEY=...        # exported before sbatch; never written into the scripts
 python src/job_scripts/gen_slurm_per_pxd.py \
   assets/templates/xHAMLETfull.slurm \
   assets/crosslinking_datasets_confident_subset.csv \
-  -o assets/slurm/pilot50 \
-  --count 50 --sort-by-raw-count \
-  --exclude PXD003737 PXD006246 PXD014738 PXD010963 PXD022119 \
-    PXD048965 PXD052923 PXD055356 PXD017020 PXD021648 PXD063968 \
-    PXD022861 PXD025220
+  -o assets/slurm/my_batch --count 50 --sort-by-raw-count --max-concurrent 5 --submit
 ```
 
-Add `--submit --batch 5 --dwell 2` to generate and submit. The generator accepts
-an `accession`, `PXD`, or `PXDs` CSV column, or a headerless first-column PXD list.
-Without selection flags it uses all accessions in CSV order. It rejects invalid
-and duplicate accessions, insufficient eligible datasets, and changed scripts
-in an existing output directory.
-For reduced PRIDE download pressure, add `--max-concurrent 5`: this keeps one
-Slurm job per PXD but links jobs into five independent `afterany` dependency
-chains. A failed job does not prevent later jobs in its chain from starting.
-The template requests 128 GB (xiSEARCH's heap is derived from it: 80% of 85%
-of the allocation), passes `--force-taxid 9606`, and PRIDE FASTAs are BOM/CRLF-normalized.
-
-Each batch directory contains:
-- `PXD*.slurm`: one job script per dataset
-- `selected_pxds.csv`: selected source metadata, in submission order
-- `submitted_jobs.csv`: successful PXD/job-ID/script mappings, flushed after
-  every submission; rerunning skips recorded PXDs and stops on submission errors
-- `runs/PXD*/slurm_<jobid>.log`, `pipeline.log`, and `work/`
-
-The submission manifest records scheduler acceptance, not pipeline success.
-Use a fresh output directory for an intentional retry of failed or cancelled jobs;
-the previous directory remains an audit trail and is not resubmitted automatically.
-
-For the remaining-candidate ReLink batch, see
-[`assets/slurm/remaining394/batch_manifest.csv`](assets/slurm/remaining394/batch_manifest.csv).
-The `pride_single` and `pride_multiple` jobs keep SDRF-derived taxids and use
-the supplied FASTA directly or concatenate all supplied FASTAs, respectively.
-The `human_reviewed` jobs force taxid 9606 and verify the shared reviewed UniProt
-cache and any existing per-PXD copy before launch. Do not submit `hold_no_raw`
-scripts: the cached PRIDE manifests list no `.raw` inputs for those datasets,
-and the launcher currently requires them. The batch manifest records prior
-job IDs from the PRIDE FASTA batch so retries can be reviewed before submission.
-
-To retry this batch as one throttled array, build the manifest immediately
-before submission and submit the command it prints:
-
-```bash
-python scripts/build_relink_retry_array.py
-sbatch --array=1-N%10 assets/slurm/remaining394/retry_array.slurm \
-  assets/slurm/remaining394/retry_array_manifest.tsv
-```
-
-The builder includes submitted or cancelled PXDs (`cancelled_pending_20261118.csv`)
-that have not completed, not queued or running, not listed in `retry_exclusions.csv`, and whose newest log shows no
-xiSEARCH divide-by-zero. Skipped PXDs and reasons go to
-`retry_array_manifest_skipped.tsv`. A PXD counts as completed only when its newest
-`runs/PXD*/slurm_*.log` reports `Processing complete: N succeeded, 0 failed` and
-every taxid/crosslinker group that log ran has a non-empty
-`relink/taxid_*/<crosslinker>/results/fdr/results.mzid`. A `results.mzid` alone is
-not proof: one is written per group as the run progresses, and files from earlier
-or failed runs are kept. Each array task runs the existing per-PXD
-script and logs to `runs/PXD*/slurm_<arrayjob>_<task>.log`. Array tasks download
-RAW files with wget (`XHAMLET_DOWNLOAD_BACKEND=wget`, one connection per file);
-export `XHAMLET_DOWNLOAD_BACKEND=aria2c` before `sbatch` to use aria2c instead. Do not rebuild while
-an array is running, since array tasks are not matched by PXD job name.
-
-Results continue to use `store/PXD*/` (layout and git-tracking policy:
-[documents/STORE_LAYOUT.md](documents/STORE_LAYOUT.md)). Existing caches are reused rather than
-force-refreshed, and temporary assessment mzML files are cleaned. RAW files are
-retained for ReLink. Log directories are created **before** `sbatch` so Slurm
-can open them immediately.
-
-After successful ReLink searches, `search_results/` contains compact
-`linear.csv`, `crosslinks.csv`, and `scan_map.csv` files, each strictly below
-50 MB. Linear exports contain rank-1 targets (not FDR-validated); crosslink
-exports and the AF3 catalog use rank-1, FDR-passing non-decoy matches.
-Backfill with `python scripts/export_search_results.py --all
---completed-pxd-file /tmp/exported_pxds.txt`, then refresh only successful PXDs
-with `python scripts/sync_result_database.py --pxd-file /tmp/exported_pxds.txt
---force`. See the store-layout document for column definitions and failure handling.
-
-ReLink uses a separate `.nextflow-run` launch directory per output group, avoiding
-shared Nextflow history/cache locks between PXDs. Under Slurm,
-`assets/relink_slurm_resources.config` caps local ReLink tasks to the allocation's
-CPUs and 85% of its memory, with one task at a time; it does not submit nested jobs.
-The template also gives every PXD its own Nextflow work directory.
-xiSEARCH's Java heap is capped at 80% of its task memory, leaving additional
-headroom for native allocations. ReLink mass-error calculation streams the
-peaks TSV, projecting only required columns and filtering before collecting
-the error values; it does not load the full peak-annotation table into RAM.
-The mzML correction also streams one spectrum at a time, preserving MS1 peaks,
-precursor metadata, chromatograms, and experimental settings.
-Each ReLink invocation writes live console output to
-`results/.nextflow-run/<run_name>.stdout.log`, rather than buffering it in the
-parent Python process until completion. This preserves available diagnostics
-when a job terminates abruptly.
-Nextflow container images also use a private per-PXD cache, seeded with links to
-existing shared images, to avoid concurrent image-promotion races. PRIDE FTP RAW
-links use the equivalent HTTPS endpoint, with one RAW worker and two connections
-per file in this template. Transfers retry transient failures up to six process
-attempts, with jittered exponential backoff (30 s doubling, capped at 10 min) and
-a 20-minute timeout per attempt. aria2 also uses a bounded internal retry count;
-HTTP 429/5xx responses, aria2 bad-HTTP-response exits (rc=22), and transient
-connection errors trigger the outer backoff. `--download-backend wget` (or
-`XHAMLET_DOWNLOAD_BACKEND=wget`) uses wget with one connection per file instead;
-it downloads to `<file>.part` and renames only on success, retrying wget network
-failures (rc=4) and HTTP 429/5xx with the same backoff. An aria2c partial cannot
-be resumed by wget and is discarded. Three consecutive failed files no
-longer abort the download phase: the downloader cools down for 10 minutes and
-continues, aborting only after three cooldowns without any successful file.
-Files that still failed get one final pass after another cooldown. RAW files are
-downloaded once into `store/PXD*/work/` and reused by later runs.
-Interrupted `.aria2` downloads are resumed rather than treated as
-complete RAW files, and ReLink runs restore missing RAWs even when assessment
-metadata is already cached. ReLink refuses to launch when any selected RAW is
-missing, empty, or still has an `.aria2` marker, rather than searching a partial
-dataset. `--limit` restricts this check to the selected RAW prefix.
-
-Singularity ReLink runs automatically reuse the installed image at
-`tools/relink/work/singularity/ghcr.io-bigbio-relink-1.0.0.img` when readable.
-The xiSEARCH, recalibration, xiFDR, and format-correction processes reference that
-file directly, so private per-PXD caches do not cause another GHCR pull.
-Set `XHAMLET_RELINK_IMAGE` to an absolute path to use another local `.sif`/`.img`;
-an explicitly configured missing or unreadable file fails configuration.
-Without an override or the installed image, the existing registry behavior is
-retained. SDRF parsing and RAW conversion use their own separate container images.
-Scout processes retain their separate ReLink 1.1.0 image requirement.
+Results go to `store/<PXD>/` ([layout](documents/STORE_LAYOUT.md)). The submission manifest records
+that Slurm accepted a job, not that the pipeline succeeded. Retry arrays, the scratch-disk workflow,
+download behaviour, ReLink resource settings, status checks and the post-run steps (search exports,
+catalog sync, website snapshot) are in [documents/OPERATIONS.md](documents/OPERATIONS.md).
 
 ## User Interface: Main CLI Commands
 
@@ -271,146 +165,124 @@ Use a profile matching the installed container runtime: `docker`, `singularity`,
 
 ### ReLink Resource Defaults
 
-xHAMLET injects a 32-CPU and 64-GB xiSEARCH cap for native Conda ReLink runs.
-These limits are based on successful one-RAW PXD042173 validation runs and
-avoid the excessive JVM garbage-collection pressure observed with larger
-resource requests.
+- Native Conda runs (`--relink-profile conda`) add `assets/relink_local_resources.config`: xiSEARCH capped
+  at 32 CPUs and 64 GB, based on successful one-RAW PXD042173 runs.
+- Under Slurm, `assets/relink_slurm_resources.config` is added automatically: tasks run locally inside
+  the allocation, one at a time, within the allocated CPUs and 85% of its memory, with the xiSEARCH Java
+  heap at 80% of its task memory.
+- `js2-m3-medium` caps xiSEARCH, recalibration and xiFDR at 8 CPUs and 24 GB (Docker). `js2-m3-xl` gives
+  xiSEARCH 96 GB with an 80 GB heap at up to 32 CPUs, recalibration 96 GB and xiFDR 64 GB (Docker).
+- Container profiles: `docker`, `singularity` (default) or `apptainer`.
+- `--relink-resume` passes `-resume` to Nextflow.
 
-The `js2-m3-medium` profile caps xiSEARCH, mass recalibration, and xiFDR at
-8 CPUs and 24 GB, matching the resources exposed by the xHAMLET JS2 m3.medium
-instance.
+When a recognized quenching reagent is present in the extracted metadata, the Xi crosslinking config adds
+its crosslinker-specific mono-quench variable modification on lysine (the only residue defined for any
+quencher) in addition to methionine oxidation; without a recognized quencher these are omitted.
 
-The `js2-m3-xl` profile gives xiSEARCH a 96-GB Docker memory limit and an
-80-GB Java heap at up to 32 CPUs, retaining container headroom for JVM native
-memory. Mass recalibration is capped at 96 GB and xiFDR at 64 GB.
-Use `--relink-resume` to reuse completed ReLink tasks from the last matching
-workflow invocation.
+**Search database.** If PRIDE supplies `.fa`, `.fas` or `.fasta` files (the suffix check is case
+insensitive), all of them are downloaded and, when there are several, concatenated in filename order into
+one `combined_pride_<digest>.fasta`; a file that does not start with `>` stops the search. Without
+supplied FASTAs the reviewed UniProt proteome for the taxid is used, from a cache shared by all runs
+(`reference_data/uniprot_fasta/`, override with `XHAMLET_UNIPROT_FASTA_CACHE`). **Searches:** ReLink runs
+once per organism × crosslinker chemistry, never mixing chemistries in one search; `--force-taxid`
+replaces the SDRF organisms with a single taxid. Details: [ARCHITECTURE.md](documents/ARCHITECTURE.md).
 
-When a recognized quenching reagent is present in extracted metadata, Xi
-crosslink configs retain its crosslinker-specific mono-quench variable
-modification on lysine in addition to oxidation. Restricting mono-quench
-sites to lysine prevents unsupported low-specificity site assignments and
-controls the modified peptide search space. The config generator omits these
-modifications when no recognized quencher is available.
+## CLI Reference (`python src/main.py`)
 
-When PRIDE supplies `.fa`, `.fas`, or `.fasta` files for a project, xHAMLET
-downloads and caches every supplied database for ReLink. Multiple files are
-concatenated in filename order into one `combined_pride_<digest>.fasta` search
-database, preserving all headers and sequences (including duplicate entries).
-A newline separates files even when an input lacks a final newline. Every
-source must pass the FASTA-header check; failed or invalid inputs stop the
-search rather than silently omitting a database. A single supplied FASTA is
-used directly. Projects with no supplied FASTA use the reviewed UniProt
-proteome for the detected taxid.
+Always pass `--config configs/config.yaml`; without it the built-in defaults apply (see
+[documents/PXD_ENHANCER_README.md](documents/PXD_ENHANCER_README.md#2-configuration)).
 
-UniProt FASTAs are downloaded once into a cache shared by all runs
-(`reference_data/uniprot_fasta/taxid_<id>_reviewed.fasta` plus a `.json` with the query, size, sequence
-count and SHA-256; override with `XHAMLET_UNIPROT_FASTA_CACHE`). Each PXD's
-`relink/fasta/taxid_<id>.fasta` is a hard link (or copy) to the cached file, so every PXD directory stays
-self-contained. Concurrent jobs take a file lock so only one downloads, and a download that breaks
-mid-stream is restarted. The cache never expires on its own: to refresh a taxid after a UniProt release,
-delete its two cache files and the next run downloads it again. The cache was seeded from identical
-copies already in the store.
+**Selection and configuration**
 
-For multi-organism and/or multi-crosslinker projects, xHAMLET runs ReLink
-separately for each organism-and-crosslinker combination. Each group runs the
-full RAW-file set with a chemistry-specific Xi config and a separate results
-directory, since XiSearch should never mix two different crosslinker
-chemistries into a single search. A PRIDE-supplied combined database is reused
-for every group; without supplied FASTAs, each group uses its taxid-specific
-UniProt database.
-
-## Stage Selection Controls
-
-| Flag | Effect |
+| Flag | Meaning |
 |---|---|
-| `--no-download` | Skip Stage 3 and fresh Stage 4 generation |
-| `--skip-spectral` | In Stage 3, skip mzML conversion + mzML_assessor |
-| `--skip-sdrf` | Skip Stage 6 |
-| `--skip-xi` | Skip Stage 8 |
-| `--relink` | Enable Stage 9 |
-| `--sdrf-only` | Run Stage 6-7 only from cache |
-| `--force-refresh` | Recompute/refetch data rather than using cache |
+| `--pxd PXD [PXD ...]` | Accessions to process |
+| `--pxd-file TSV` | Tab-separated file with an `Accession` column (any case; `#` comment lines skipped) |
+| `--config YAML` | Configuration file |
+| `--data-dir DIR` | Store root; overrides `storage.base_dir` |
+| `--prompts-dir DIR` | Prompt directory; overrides `prompts.dir` |
+| `--prompts KEY [KEY ...]` | Stage 5 prompts to run (default: `prompts.enabled`, else every prompt file) |
+| `--model NAME` | LLM model; overrides `llm.model` |
+| `--llm-base-url URL` | LLM API base URL; overrides `llm.base_url` (auto-detects OpenRouter or OpenAI when unset) |
+| `--force-refresh` | Recompute and refetch instead of using caches |
+| `--force-taxid TAXID` | Run ReLink for this single NCBITaxon ID instead of the SDRF organisms. A PRIDE-supplied FASTA is still used when present; the taxid then names the run directory and selects the UniProt FASTA when none is supplied |
 
-## Main Arguments
+**Stage selection**
 
-- `--pxd PXD...`: one or more accessions
-- `--pxd-file <tsv>`: load accession list from TSV (`Accession` column)
-- `--config <yaml>`: load config file
-- `--data-dir <dir>`: base output directory
-- `--prompts-dir <dir>`: prompt directory
-- `--prompts <keys...>`: explicit prompt subset for Stage 5
-- `--model <name>`: LLM model override
-- `--limit N`: cap RAW files per PXD
-- `--nproc N|auto`: parallel workers for raw processing
-- `--relink-profile <name>`: Nextflow profile for ReLink
-- `--relink-resume`: pass `-resume` to Nextflow
-- `--relink-work-dir <dir>`: Nextflow work dir override
-- `--relink-queue-size N`: Nextflow queue size
-- `--force-taxid TAXID`: run ReLink for this single NCBITaxon ID (e.g. `9606`)
-  instead of the SDRF organisms; only matters for the UniProt FASTA fallback when
-  PRIDE supplies no FASTA. Default: SDRF organisms (legacy behavior)
-- `--verbose`: debug logging
-- `--log-file <file>`: custom log path
+| Flag | Meaning |
+|---|---|
+| `--no-download` | Skip stages 3 and 4 (RAW download, ThermoRawFileParser, mzML assessor) |
+| `--skip-spectral` | Skip only mzML conversion and the assessor (download and metadata JSON still run) |
+| `--skip-sdrf` | Skip stage 6 |
+| `--skip-xi` | Skip stage 8 |
+| `--relink` | Run stage 9 (ReLink); also keeps `.raw` files, overriding `--clean-raw` |
+| `--sdrf-only` | Generate and validate the SDRF from cached data only (stages 6 and 7) |
 
-## Config Semantics
+**Raw processing**
 
-Current config loader path is explicit. Pass config with `--config`.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--limit N` | all | Only the first N RAW files per PXD |
+| `--nproc N\|auto` | `1` | Parallel workers for download and ThermoRawFileParser within one PXD; `auto` is `floor(cpu_count / number of PXDs)`, minimum 1 |
+| `--download-backend {aria2c,wget}` | `$XHAMLET_DOWNLOAD_BACKEND` or `aria2c` | wget uses one connection per file |
+| `--aria2c-connections N` | `16` | aria2c connections per file; ignored with wget |
+| `--clean-raw` | off | Delete each `.raw` right after ThermoRawFileParser |
+| `--clean-mzml` | off | Delete `.mzML` files from `work/` after the assessor |
 
-Example:
+**ReLink**
 
-```bash
-python src/main.py --pxd PXD042173 --config configs/config.yaml
-```
+| Flag | Default | Meaning |
+|---|---|---|
+| `--relink-profile NAME` | `singularity` | Nextflow profile: `docker`, `singularity`, `apptainer`, `conda`, `js2-m3-medium`, `js2-m3-xl` |
+| `--relink-resume` | off | Pass `-resume` to Nextflow |
+| `--relink-work-dir DIR` | `relink.work_dir` in the config | Nextflow work directory (`-work-dir`) |
+| `--relink-queue-size N` | Nextflow default | Maximum concurrent Nextflow tasks (`-qs`) |
 
-Important keys in `configs/config.yaml`:
-- `llm.model`, `llm.temperature`
-- `storage.base_dir`
-- `prompts.dir`
-- `prompts.enabled`
+**Utilities and logging**
 
-### What prompts.enabled means
+| Flag | Default | Meaning |
+|---|---|---|
+| `--create-prompts` | | Write default prompt files into `--prompts-dir` and exit |
+| `--list-prompts` | | List prompts in `--prompts-dir` and exit |
+| `--save-config PATH` | | Write the effective configuration and exit |
+| `--log-file FILE` | `pxd_enhancer.log` | Log file; `''` disables file logging |
+| `--verbose` | off | DEBUG logging with tracebacks |
 
-`prompts.enabled` is the default Stage 5 prompt list used when:
-- you do not pass `--prompts` on CLI.
+`--create-prompts` and `--list-prompts` read `--prompts-dir` (not the YAML), so pass it explicitly, for
+example `python src/main.py --list-prompts --prompts-dir prompts`.
+The process exits with status 1 if any PXD raised an error or, with `--relink`, ended with ReLink status
+`failed`.
 
-Selection precedence:
-1. CLI `--prompts` (highest)
-2. Config `prompts.enabled`
-3. All `.txt` files in the prompts directory (fallback)
+## Configuration
 
-## Prompts Used In LLM Metadata Extraction
+`python src/main.py` loads a YAML file only when `--config` is given (use `configs/config.yaml`;
+create it from `config.yaml.sample`, which `src/setup.sh` does). The CLI reads these keys:
 
-Prompt files currently present in [prompts](prompts):
+| Key | Purpose |
+|---|---|
+| `storage.base_dir` | Store root (`./store`) |
+| `prompts.dir` | Prompt files (`./prompts`) |
+| `prompts.enabled` | Default Stage 5 prompt list |
+| `llm.model`, `llm.base_url` | Model and API endpoint |
+| `relink.work_dir` | Default `--relink-work-dir` |
 
-- `disease_treatment.txt`
-- `factor_values.txt`
-- `ms_acquisition.txt`
-- `organism_sample.txt`
-- `sample_attributes.txt`
-- `sample_preparation.txt`
-- `xlms_conditions.txt`
-- `xlms_reagents.txt`
+Other keys in the sample file (for example `llm.temperature`) are not read by the CLI. Details and the
+Python API: [documents/PXD_ENHANCER_README.md](documents/PXD_ENHANCER_README.md).
 
-### Which prompts are called
+### Prompts
 
-- Stage 5 LLM extraction calls the selected prompt list (from `--prompts`, `prompts.enabled`, or all files).
+Stage 5 runs, in order of precedence: `--prompts`, else `prompts.enabled`, else every `.txt` file in the
+prompts directory. `configs/config.yaml` enables eight of the nine files in [prompts](prompts):
+`disease_treatment`, `factor_values`, `ms_acquisition`, `organism_sample`, `sample_attributes`,
+`sample_preparation`, `xlms_conditions` and `xlms_reagents`. `condensate_detection` is not enabled by default.
 
 ## Output Layout
 
-Per accession under `pxd_data/<PXD>/`:
-
-- `pride/project_details.json`
-- `pmc/full_text.json`
-- `llm/responses.json`
-- `assessment/*-metadata.json` (thermorawfileparser per-file metadata)
-- `assessment/study_metadata.json` (mzML_assessor study-level output)
-- `assessment/spectral_summary.json` (Stage 4 merged spectral metadata)
-- `sdrf/<PXD>.sdrf.tsv`
-- `configs/<PXD>_crosslinking.conf`
-- `configs/<PXD>_linear.conf`
-- `enhanced/metadata.json`
-- `relink/taxid_<taxid>/results/` (if ReLink enabled)
+Each accession gets `store/<PXD>/` (`storage.base_dir`): `pride/`, `pmc/`, `ncbi/`, `llm/`,
+`assessment/`, `sdrf/`, `configs/` (`xi_crosslinking[_<chem>].conf`, `xi_linear[_<chem>].conf`),
+`enhanced/metadata.json`, and with ReLink `relink/`, `search_results/` and later `af3_predictions/`.
+RAW files live in the ignored `work/` directory. The full layout, file contents and git-tracking
+policy are in [documents/STORE_LAYOUT.md](documents/STORE_LAYOUT.md).
 
 ## Result Catalog
 
@@ -429,20 +301,24 @@ This writes `xhamlet-results.sqlite3` locally and generates
 [documents/RESULT_CATALOG_AND_EXPLORER.md](documents/RESULT_CATALOG_AND_EXPLORER.md)
 for PostgreSQL and publishing options.
 
-## Crosslinker Reagent Coverage
+## Crosslinker Reagent Coverage (2026-10-14 snapshot)
 
 A full reanalysis of all 1,045 PXDs in `assets/crosslinking_datasets_list.tsv`
 found the following crosslinker-extraction/mapping breakdown (see
-[documents/CROSSLINKER_EXTRACTION_FAILURE_ANALYSIS.md](documents/CROSSLINKER_EXTRACTION_FAILURE_ANALYSIS.md)
-for the full per-PXD table and manual spot-check investigation):
+[documents/analysis/CROSSLINKER_EXTRACTION_FAILURE_ANALYSIS.md](documents/analysis/CROSSLINKER_EXTRACTION_FAILURE_ANALYSIS.md)
+for the full per-PXD table and manual spot-check investigation, a dated 2026-10-14 snapshot):
 
 | Status | PXDs | Notes |
 |---|---:|---|
 | **Usable now** — mapped to a verified DB entry with a real, mass-bearing Xi config | **474** | Ready for XiSearch/ReLink today; see `assets/crosslinking_datasets_true_subset.csv` below. |
-| Mapped, but config has no mass (xi_class `NonCovalentBound`) | 61 | Reagent resolved (FA/Formaldehyde, Benzoyl, Click, photo-Met, photo-Leu), but the generated config omits the `MASS` field, so XiSearch cannot computationally detect crosslinks for these yet. |
+| Mapped, but config has no mass (xi_class `NonCovalentBound`) | 61 | Reagent resolved (FA/Formaldehyde, Benzoyl, Click, photo-Met, photo-Leu), but the generated config line is `crosslinker:NonCovalentBound:Name:<name>` with no mass or linked residues, so these are not mass-defined crosslink searches and need separate interpretation. |
 | Mapped to a DB entry still awaiting human chemistry verification (`NeedsVerification`) | 77 | Needs a chemist to confirm monoisotopic mass/chemistry before use (see `scripts/normalize_crosslinker_database.py`). |
 | No valid crosslinker reagent identified | 433 | Mostly proximity-labeling (TurboID/BioID/APEX), native UV photo-crosslinking, natural/enzymatic crosslinks, or a non-XL-MS study altogether — see the analysis doc for the full breakdown. |
 | **Total** | **1,045** | |
+
+The registry has changed since this snapshot (for example `sulfo-SBP` now has a definition), so the
+counts are historical; the current registry is described in
+[documents/XI_CONFIG_GENERATOR_SUMMARY.md](documents/XI_CONFIG_GENERATOR_SUMMARY.md).
 
 **[assets/crosslinking_datasets_true_subset.csv](assets/crosslinking_datasets_true_subset.csv)**
 is the curated subset of 474 PXDs confirmed to have a fully usable,
@@ -686,18 +562,30 @@ Check:
 
 ### ReLink skipped or failed
 
-Common causes:
-- SDRF missing or invalid
-- Xi configs not generated
-- no local RAW files in `work/`
-- Nextflow profile/container/runtime issues
+`stages.relink` in `enhanced/metadata.json` is `skipped_no_sdrf` or `skipped_no_xi_configs` when an
+earlier stage did not succeed, `failed` when ReLink raised an error, and `partial` when some RAW files were
+skipped. Common causes of failure:
+- an unsupported or `NeedsVerification` crosslinker (no Xi config can be generated);
+- no PRIDE-size-verified RAW file in `store/<PXD>/work/` (incomplete or archive-extracted files are skipped);
+- a PRIDE FASTA that does not start with `>`;
+- Nextflow profile, container or runtime issues, or the 20-hour ReLink process limit.
 
-## Additional Docs
+Failure triage for batch runs is in [documents/OPERATIONS.md](documents/OPERATIONS.md#7-checking-status).
 
-- Architecture: [documents/ARCHITECTURE.md](documents/ARCHITECTURE.md)
-- Build notes: [documents/BUILD_SUMMARY.md](documents/BUILD_SUMMARY.md)
-- Result catalog and static explorer: [documents/RESULT_CATALOG_AND_EXPLORER.md](documents/RESULT_CATALOG_AND_EXPLORER.md)
-- Crosslinker extraction failure analysis: [documents/CROSSLINKER_EXTRACTION_FAILURE_ANALYSIS.md](documents/CROSSLINKER_EXTRACTION_FAILURE_ANALYSIS.md)
+## Analysis Notebook
+
+The [subunit coverage notebook](src/analysis/subunit_xl_coverage.ipynb) uses
+accepted catalog observations and their source mzIdentML files to compare
+crosslinkable-residue coverage by UniProt subunit count. It uses the cached
+reviewed FASTA and the [UniProt subunit annotation snapshot](assets/uniprot_9606_reviewed_subunits.tsv).
+It also plots the subunit-count distribution of unique XL-associated proteins
+and a linear-search baseline that includes zero coverage for proteins with no
+accepted XL in the same completed search groups.
+Plot 4 uses seven panels in one column with a shared x-axis (subunit counts
+1–6). The top panel shows the fraction of linear-search proteins with zero
+localized unique XLs; the others show the fraction with at least N.
+Plot 5 is a stacked bar chart of linear-search proteins split into linear-only
+and those with at least one accepted ReLink XL, by subunit count 1–6.
 
 ## References
 

@@ -1,3 +1,9 @@
+> **Dated analysis snapshot (2026-10-14).** This records a one-time investigation of crosslinker
+> extraction failures on the 1,045-PXD reanalysis. It is **not** maintained as documentation and
+> does not describe current pipeline behaviour; counts and failure modes reflect the code and
+> data at that date. For how crosslinker definitions and Xi configs work today, see
+> [XI_CONFIG_GENERATOR_SUMMARY.md](../XI_CONFIG_GENERATOR_SUMMARY.md).
+
 # Crosslinker Extraction Failure Analysis
 
 ## Purpose

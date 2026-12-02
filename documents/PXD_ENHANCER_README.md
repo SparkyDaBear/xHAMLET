@@ -1,306 +1,176 @@
-# PXD Metadata Enhancer
+# `pxd_enhancer` Module Reference
 
-A pythonic tool for enriching PRIDE (proteomics) project metadata with LLM-extracted information.
+Reference for the Python package in [`src/pxd_enhancer/`](../src/pxd_enhancer). It describes what each
+module does, the public entry points, which configuration the CLI actually reads, and how to call the
+package from Python. For what the pipeline does end to end, read [ARCHITECTURE.md](ARCHITECTURE.md);
+for command-line usage, read the [README](../README.md).
 
-## Overview
+Verified against the code on 2026-12-01.
 
-This tool:
-1. Fetches PRIDE project metadata (via PRIDE REST API)
-2. Extracts publication information (DOI, PubMed IDs)
-3. Fetches publication full text from PubMed Central (PMC)
-4. Queries OpenAI LLM with customizable prompts to extract structured metadata
-5. Caches all API responses for efficient reprocessing
-6. Stores results in organized JSON format
+---
 
-## Architecture
+## 1. Modules
 
-### Module Structure
+| Module | Main object | Purpose |
+|---|---|---|
+| `extractor.py` | `PXDMetadataEnhancer`, `select_relink_raws` | Orchestrates the 10 pipeline stages for one PXD |
+| `pride_client.py` | `PrideClient` | PRIDE REST API v3: project details, file list, download links, publication info |
+| `pmc_client.py` | `PMCClient` | PubMed Central: PMID→PMCID, BioC full text, supplementary files |
+| `ncbi_client.py` | `NCBIClient` | NCBI Entrez: PubMed summaries and full text, DOI→PMID search. Needs an email |
+| `data_store.py` | `DataStore` | Reads and writes the per-PXD cache directories under `store/` |
+| `llm_client.py` | `LLMClient` | OpenAI-compatible chat client (OpenRouter or OpenAI) |
+| `prompt_templates.py` | `PromptTemplates` | Loads the prompt text files from `prompts/` |
+| `raw_processor.py` | `RawFileProcessor`, `is_complete_raw`, `pride_raw_size` | RAW download (aria2c or wget), size check, metadata extraction, mzML conversion, assessor |
+| `assessor_runner.py` | `AssessorRunner` | Merges ThermoRawFileParser and mzML assessor outputs with PRIDE and publication data into the spectral summary |
+| `ontology_mapper.py` | `OntologyMapper` | Maps instrument, fragmentation, organism, label, enzyme and modification names to ontology terms |
+| `ols_client.py` | `lookup` | OLS4 fallback when the static maps in `ontology_mapper.py` have no match (cached per process) |
+| `sdrf_writer.py` | `SDRFWriter` | Writes the crosslinking-template SDRF, one row per RAW file |
+| `xi_config_generator.py` | `XiConfigGenerator` | Turns crosslinker definitions into xiSEARCH crosslinking and linear configs |
+| `relink_runner.py` | `ReLinkRunner` | Prepares FASTA and filtered SDRF and runs ReLink once per taxid × crosslinker chemistry |
+| `config.py` | `Config` | YAML configuration with defaults and dotted-key lookup |
 
-```
-pxd_enhancer/
-├── __init__.py              # Package initialization
-├── pride_client.py          # PRIDE API interactions
-├── pmc_client.py            # PMC API interactions
-├── data_store.py            # Local file storage/retrieval
-├── llm_client.py            # OpenAI LLM interactions
-├── prompt_templates.py      # LLM prompt management
-├── config.py                # Configuration management
-└── extractor.py             # Main orchestrator class
-```
+`pxd_enhancer/__init__.py` exports `PXDMetadataEnhancer`, `NCBIClient`, `XiConfigGenerator`,
+`RawFileProcessor`, `AssessorRunner`, `OntologyMapper`, `SDRFWriter` and `ReLinkRunner`. The other
+modules are imported by path (for example `from pxd_enhancer.config import Config`).
 
-### Class Overview
+Outside the package, `src/main.py` is the CLI. `src/ExtractMetadata.py` is a development test
+script and `src/ExamingConfig.py` is a scratch script for inspecting Xi configs; neither is part of
+the pipeline.
 
-**PrideClient**: Fetches project metadata and file lists from PRIDE API
-- `fetch_project_details(pxd)` - Get project metadata
-- `fetch_project_files(pxd)` - Get file listing
-- `extract_publication_info(project_details)` - Extract DOI and PubMed IDs
+### Public entry points
 
-**PMCClient**: Fetches publication data from PubMed Central
-- `pmid_to_pmcid(pmid)` - Convert PubMed ID to PMCID
-- `fetch_full_text(pmcid)` - Get full text in BioC JSON format
-- `extract_text_sections(bioc_json)` - Parse text sections (abstract, methods, etc.)
-- `fetch_supplementary_files(pmcid)` - Get supplementary materials
+| Class | Methods |
+|---|---|
+| `PXDMetadataEnhancer` | `process_pxd(pxd, ...)` (all 10 stages), `generate_sdrf(pxd)` (stages 6–7 from cached data only; the `--sdrf-only` flag), `get_pxd_metadata(pxd)`, `list_processed_pxds()` |
+| `PrideClient` | `fetch_project_details`, `fetch_project_files`, `extract_file_download_links`, `extract_publication_info` |
+| `PMCClient` | `pmid_to_pmcid`, `fetch_full_text`, `fetch_supplementary_files`, `download_supplementary_file`, `extract_text_sections` |
+| `NCBIClient` | `fetch_pubmed_summary`, `pmid_to_pmcid`, `fetch_pubmed_full_text`, `search_pubmed`, `search_by_doi`, `fetch_publication_by_doi`, `get_publication_metadata` |
+| `DataStore` | `get_pxd_dir`, `get_subdirs`, `get_work_dir`, `save_json`, `load_json`, `load_full_json`, `file_exists`, `list_pxds`, `compile_pxd_summary`, `save_pxd_summary` |
+| `LLMClient` | `query`, `batch_query`, `parse_json_response`, `cache_response` |
+| `PromptTemplates` | `get_prompt`, `get_prompts`, `list_prompts`, `reload_prompts`, `create_default_prompts` |
+| `RawFileProcessor` | `select_files_for_assessment`, `run(file_list)` |
+| `AssessorRunner` | `parse_per_file_metadata`, `parse_study_metadata`, `build_spectral_summary` |
+| `OntologyMapper` | `map_instrument`, `map_dissociation`, `map_organism`, `map_label`, `map_cleavage_agent`, `map_modification` |
+| `SDRFWriter` | `write(pxd, file_list, llm_responses, spectral_summary, pride_data, output_path, assessed_files)` |
+| `XiConfigGenerator` | `get_crosslinker`, `get_dataset_crosslinker_names`, `safe_run_name`, `generate_configs`, `save_configs` |
+| `ReLinkRunner` | `run_for_pxd`, `extract_taxids_from_sdrf`, `fetch_project_fasta`, `fetch_fasta_for_taxid`, `run_nextflow`, `write_filtered_sdrf` |
 
-**DataStore**: Manages local caching of all data
-- `save_json(data, pxd, category, filename)` - Save with metadata
-- `load_json(pxd, category, filename)` - Load from cache
-- `file_exists(pxd, category, filename)` - Check if cached
-- `compile_pxd_summary(pxd)` - Combine all data for a PXD
+Behaviour worth knowing:
 
-**LLMClient**: Interfaces with OpenAI API
-- `query(prompt, text)` - Single prompt query
-- `batch_query(prompts_dict, text)` - Multiple prompts
-- `parse_json_response(response)` - Extract JSON from response
-- `cache_response(...)` - Format response for storage
+- **`DataStore` categories.** `save_json`/`load_json` accept the categories `pride`, `pmc`, `ncbi`,
+  `llm`, `enhanced`, `assessment`, `sdrf` and `relink`; each is a subdirectory of `store/<PXD>/`
+  that is created on first use. `configs/`, `search_results/`, `work/` and `af3_predictions/` are
+  written by other components (see [STORE_LAYOUT.md](STORE_LAYOUT.md)). `compile_pxd_summary` /
+  `save_pxd_summary` write `enhanced/summary.json`, which is separate from the
+  `enhanced/metadata.json` that `process_pxd` writes.
+- **`NCBIClient` and the DOI fallback.** `PXDMetadataEnhancer` creates an `NCBIClient` only when an
+  email is available (the `NCBI_EMAIL` environment variable or an `email` argument). `main.py` does
+  not pass an email, so on the command line the DOI-based publication lookup in stage 2 is active
+  only when `NCBI_EMAIL` is set.
+- **`ReLinkRunner` location.** `PXDMetadataEnhancer` builds `ReLinkRunner(relink_dir="./tools/relink")`,
+  a path relative to the current directory, so run the CLI from the repository root.
+- **LLM client.** `LLMClient` uses OpenRouter when `OPENROUTER_API_KEY` is set, otherwise OpenAI with
+  `OPENAI_API_KEY`. The default temperature in the class is 0.3, and `PXDMetadataEnhancer` does not
+  pass the `llm.temperature` value from the configuration file.
+- **`process_pxd` defaults.** The Python default for `relink_profile` is `docker`; the CLI default
+  (`--relink-profile`) is `singularity`.
 
-**PromptTemplates**: Manages LLM prompts
-- `get_prompt(key)` - Get prompt by name
-- `get_prompts(keys)` - Get multiple prompts
-- `list_prompts()` - List available prompts
-- `create_default_prompts()` - Initialize default prompt files
+---
 
-**PXDMetadataEnhancer**: Main orchestrator
-- `process_pxd(pxd, force_refresh, prompt_keys)` - Full workflow
-- `get_pxd_metadata(pxd)` - Retrieve processed metadata
-- `list_processed_pxds()` - List all processed PXDs
+## 2. Configuration
 
-## Installation
+`Config` applies a YAML file over built-in defaults, but only when a path is passed and the file
+exists: `main.py` does not look for `configs/config.yaml` on its own, so **always pass
+`--config configs/config.yaml`**. Without it (or with a path that does not exist, which is silently
+ignored) the built-in defaults run: base directory `./pxd_data`, model `gpt-4-turbo`, and a
+different default prompt list. `main.py` reads only these keys:
 
-```bash
-# Install dependencies
-pip install -r requirements.txt
+| Key | Used for |
+|---|---|
+| `storage.base_dir` | The store root (`./store`) |
+| `prompts.dir` | Prompt files (`./prompts`) |
+| `prompts.enabled` | Prompts run by default (see below) |
+| `llm.model` | Model name |
+| `llm.base_url` | API base URL; `null` auto-detects OpenRouter vs OpenAI |
+| `relink.work_dir` | Default for `--relink-work-dir` (Nextflow intermediates) |
 
-# Set your OpenAI API key
-export OPENAI_API_KEY="sk-..."
-```
+Other keys (`llm.temperature`, `llm.max_retries`, `storage.cache_*`, `pride.*`, `pmc.*`, `ncbi.*`,
+`download.*`, `assessment.*`, `sdrf.*`) exist in `Config.DEFAULT_CONFIG` but nothing in the CLI
+reads them; behaviour is controlled by command-line flags instead. `python src/main.py --config configs/config.yaml --save-config <path>` writes the effective
+configuration.
+`configs/config_condensate_detection.yaml` is a separate configuration used only by
+`scripts/test_condensate_detection.py`.
 
-## Configuration
+### Prompts
 
-### Basic Usage (Default Config)
+`configs/config.yaml` enables eight prompts: `disease_treatment`, `factor_values`, `ms_acquisition`,
+`organism_sample`, `sample_attributes`, `sample_preparation`, `xlms_conditions`, `xlms_reagents`.
+`prompts/condensate_detection.txt` exists but is not enabled. Select prompts per run with
+`--prompts`. Each prompt file is plain text, and the model's JSON answers are cached in
+`store/<PXD>/llm/responses.json`.
 
-```bash
-# Process a single PXD
-python src/main.py --pxd PXD000001
+`--list-prompts` and `--create-prompts` read the `--prompts-dir` flag, not `prompts.dir` from the
+YAML, so pass it explicitly: `python src/main.py --list-prompts --prompts-dir prompts`. Without
+`--prompts-dir` they fail with a `TypeError` (the directory is `None`).
 
-# Process multiple PXDs
-python src/main.py --pxd PXD000001 PXD000002 PXD000003
+### Environment variables
 
-# Use specific prompts
-python src/main.py --pxd PXD000001 --prompts organism disease
+| Variable | Use |
+|---|---|
+| `OPENROUTER_API_KEY` | LLM access through OpenRouter (preferred when set) |
+| `OPENAI_API_KEY` | LLM access through OpenAI when OpenRouter is not configured |
+| `NCBI_EMAIL` | Enables the NCBI DOI lookup (`NCBIClient` reads it; `PMCClient` does not) |
+| `NCBI_API_KEY` | Optional; raises the NCBI rate limit |
+| `XHAMLET_DOWNLOAD_BACKEND` | Default for `--download-backend` (`aria2c` or `wget`) |
+| `XHAMLET_UNIPROT_FASTA_CACHE` | Overrides the UniProt FASTA cache directory (default `reference_data/uniprot_fasta/`) |
+| `XHAMLET_DATABASE_URL` | PostgreSQL URL for `scripts/sync_result_database.py` |
 
-# Force refresh (ignore cache)
-python src/main.py --pxd PXD000001 --force-refresh
-```
+---
 
-### Configuration File
-
-Create `config.yaml` (copy from `config.yaml.sample`):
-
-```yaml
-pride:
-  base_url: "https://www.ebi.ac.uk/pride/ws/archive/v3"
-  timeout: 30
-
-pmc:
-  email: "your.email@example.com"  # Recommended for PMC
-  api_key: null
-
-llm:
-  model: "gpt-4-turbo"
-  temperature: 0.3
-
-storage:
-  base_dir: "./pxd_data"
-  cache_pride: true
-  cache_pmc: true
-  cache_llm: true
-
-prompts:
-  dir: "./prompts"
-  enabled: [organism, disease, experimental_design, quantification, key_findings]
-```
-
-Use with CLI:
-```bash
-python src/main.py --pxd PXD000001 --config config.yaml
-```
-
-### Prompt Management
-
-```bash
-# Create default prompts
-python src/main.py --create-prompts
-
-# List available prompts
-python src/main.py --list-prompts
-
-# Save current config
-python src/main.py --save-config myconfig.yaml
-```
-
-## Usage Examples
-
-### Example 1: Basic Processing
+## 3. Calling the package from Python
 
 ```python
+import sys
+sys.path.insert(0, "src")          # run from the repository root
+
 from pxd_enhancer import PXDMetadataEnhancer
 
 enhancer = PXDMetadataEnhancer(
-    base_dir="./pxd_data",
-    prompts_dir="./prompts"
+    base_dir="./store",
+    prompts_dir="./prompts",
+    llm_model="google/gemma-4-31b-it",
 )
 
-result = enhancer.process_pxd("PXD000001")
-print(result)
-```
-
-### Example 2: Custom Prompts
-
-```python
-# Use only specific prompts
 result = enhancer.process_pxd(
-    "PXD000001",
-    prompt_keys=["organism", "disease", "experimental_design"]
+    "PXD031997",
+    no_download=True,      # metadata and LLM only; skip RAW download
+    skip_xi=False,
 )
+print(result["stages"])    # {'pride': 'success', 'publication': ..., 'llm': ..., ...}
+
+metadata = enhancer.get_pxd_metadata("PXD031997")   # enhanced/metadata.json
 ```
 
-### Example 3: Batch Processing with Caching
+`process_pxd` returns a dictionary with a `stages` map (see the status values in
+[ARCHITECTURE.md](ARCHITECTURE.md#2-per-pxd-pipeline-process_pxd)) plus stage outputs such as
+`xi_config_paths` and, with `relink=True`, `relink` and `relink_input_coverage`.
+Generate an SDRF from cached data without any network access:
 
 ```python
-pxds = ["PXD000001", "PXD000002", "PXD000003"]
-
-for pxd in pxds:
-    try:
-        result = enhancer.process_pxd(pxd)
-        # Data is automatically cached
-        print(f"✓ {pxd} processed")
-    except Exception as e:
-        print(f"✗ {pxd} failed: {e}")
-
-# Later, retrieve cached data
-metadata = enhancer.get_pxd_metadata("PXD000001")
+enhancer.generate_sdrf("PXD031997")
 ```
 
-### Example 4: Custom Configuration
+---
 
-```python
-from pxd_enhancer.config import Config
+## 4. Logging and errors
 
-config = Config("config.yaml")
-config.config["llm"]["model"] = "gpt-4"
-config.save_yaml("custom_config.yaml")
+`main.py` logs to the console and to `pxd_enhancer.log` (change with `--log-file`; `--verbose`
+sets DEBUG and includes tracebacks). A PXD that raises is logged, counted as failed, and the
+batch continues; the process exits with status 1 if any PXD failed. Stage failures that do not
+raise are recorded in the `stages` map in `enhanced/metadata.json`.
 
-enhancer = PXDMetadataEnhancer(
-    base_dir=config.get("storage.base_dir"),
-    prompts_dir=config.get("prompts.dir"),
-    llm_model=config.get("llm.model")
-)
-```
+## 5. Related documents
 
-## Data Structure
-
-Each PXD's data is organized as:
-
-```
-pxd_data/
-└── PXD000001/
-    ├── pride/
-    │   └── project_details.json      # PRIDE API response
-    ├── pmc/
-    │   ├── full_text.json            # PMC full text (BioC format)
-    │   └── sections.json             # Extracted text sections
-    ├── llm/
-    │   └── responses.json            # LLM query responses
-    └── enhanced/
-        ├── metadata.json             # Final compiled metadata
-        └── summary.json              # Summary of all data
-```
-
-### Example Output Structure
-
-```json
-{
-  "pxd": "PXD000001",
-  "processed_at": "2026-03-01T12:34:56.789012",
-  "stages": {
-    "pride": "success",
-    "pmc": "success",
-    "llm": "success",
-    "compilation": "success"
-  },
-  "pride_data": { /* PRIDE API response */ },
-  "pmc_data": { /* PMC BioC JSON */ },
-  "llm_responses": {
-    "organism": {
-      "response": "...",
-      "parsed": { /* JSON if parseable */ },
-      "queried_at": "2026-03-01T12:34:56",
-      "model": "gpt-4-turbo"
-    },
-    /* ... other prompts ... */
-  }
-}
-```
-
-## Default Prompts
-
-The tool comes with built-in prompts for:
-
-1. **organism** - Extract organism names, taxonomy IDs, tissue types
-2. **disease** - Extract disease/condition information
-3. **experimental_design** - Summarize study design and variables
-4. **quantification** - Identify quantification methods (LFQ, TMT, etc.)
-5. **key_findings** - Extract primary findings and protein counts
-
-Prompt files stored in `./prompts/` directory.
-
-## Error Handling
-
-The tool logs failures and continues processing other PXDs:
-
-```
-ERROR: pxd_enhancer.pride_client - Failed to fetch PXD000001: Connection timeout
-ERROR: pxd_enhancer.extractor - Failed to process PXD000001: PRIDE data fetch failed
-```
-
-Use `--verbose` flag for detailed debugging:
-
-```bash
-python src/main.py --pxd PXD000001 --verbose
-```
-
-## Logging
-
-Log file: `pxd_enhancer.log`
-
-Configure in `config.yaml`:
-```yaml
-logging:
-  level: "DEBUG"  # DEBUG, INFO, WARNING, ERROR
-```
-
-## Environment Variables
-
-Required:
-- `OPENAI_API_KEY` - Your OpenAI API key
-
-Optional:
-- `NCBI_EMAIL` - Email for PMC requests (recommended)
-- `NCBI_API_KEY` - NCBI API key for higher rate limits
-
-## Next Steps
-
-Future enhancements:
-1. Add support for other LLM providers (Anthropic, local models)
-2. Implement parallel processing for batch PXDs
-3. Add data validation and schema enforcement
-4. Create web interface for browsing results
-5. Integrate with downstream analysis pipelines
-
-## Citation
-
-If you use this tool in your research, please cite:
-```
-PXD Metadata Enhancer (2026)
-XLMS-PPI Working Group
-```
+[ARCHITECTURE.md](ARCHITECTURE.md) (pipeline flow), [STORE_LAYOUT.md](STORE_LAYOUT.md) (output
+directories), [XI_CONFIG_GENERATOR_SUMMARY.md](XI_CONFIG_GENERATOR_SUMMARY.md) (crosslinker
+definitions), [OPERATIONS.md](OPERATIONS.md) (batch runs).
